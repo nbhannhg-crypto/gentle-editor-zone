@@ -1,0 +1,14 @@
+import { describe, expect, it } from "vitest";
+import { DEFAULT_PLUS, firstLiveName, insertLead, livePhone, makeLiveLead, matchInstant, MARRIAGE_FEES, PlusEventGuard, reconnectDelay, vipReply, type LiveEvent } from "./live-plus";
+const event: LiveEvent = { id: "c1", type: "comment", user: "نوف عبدالله", text: "أبي أسجل", at: 1000 };
+describe("تطوير البث المستقل", () => {
+  it("يحافظ على سياسة الرسوم دون دفع قبل الموافقة", () => { expect(MARRIAGE_FEES.beforeApproval).toBe(0); expect(MARRIAGE_FEES.seriousness).toBe(500); expect(MARRIAGE_FEES.afterMarriage).toBe(1500); expect(MARRIAGE_FEES.searchAgain).toBe(true); });
+  it("يطابق التسجيل بالألف والهمزة دون مطابقة جزء من كلمة", () => { expect(matchInstant("أبي أسجل", DEFAULT_PLUS.rules)?.id).toBe("register"); expect(matchInstant("من ويندوز", DEFAULT_PLUS.rules)).toBeUndefined(); });
+  it("لا ينطق رداً معطلاً", () => { expect(matchInstant("كم الرسوم", DEFAULT_PLUS.rules.map((r) => ({ ...r, enabled: false })))).toBeUndefined(); });
+  it("ينطق الاسم الأول فقط ولا يختلق اسم المستخدم غير الواضح", () => { expect(firstLiveName("نوف عبدالله")).toBe("نوف"); expect(firstLiveName("أبو إياد محمد")).toBe("أبو إياد"); expect(firstLiveName("user_123")).toBe(""); expect(firstLiveName("الغالي")).toBe(""); });
+  it("يميّز الهدية الكبيرة وينتظر اكتمال سلسلة الهدية", () => { const gift: LiveEvent = { ...event, type: "gift", gift: "أسد", giftFinished: false }; expect(vipReply(gift, DEFAULT_PLUS)).toBeUndefined(); expect(vipReply({ ...gift, giftFinished: true }, DEFAULT_PLUS)).toContain("نوف"); expect(vipReply({ ...gift, gift: "وردة", giftFinished: true }, DEFAULT_PLUS)).toBeUndefined(); });
+  it("يمنع الرد المكرر ويفرض مهلة نفس الشخص", () => { const guard = new PlusEventGuard(); expect(guard.accept(event, "register", 30, 1000)).toBe(true); expect(guard.accept(event, "register", 30, 32000)).toBe(false); expect(guard.accept({ ...event, id: "c2" }, "register", 30, 2000)).toBe(false); expect(guard.accept({ ...event, id: "c3" }, "register", 30, 32000)).toBe(true); });
+  it("يحفظ الطلب مرة واحدة ولا يستنتج النوع من بحث الشخص عن عروس", () => { const lead = makeLiveLead({ ...event, text: "أبي عروس" }); expect(lead.gender).toBe("unknown"); expect(insertLead([lead], { ...lead, id: "another" })).toEqual([lead]); });
+  it("يقرأ رقم سعودي بالأرقام العربية ويرفض رقم العمر", () => { expect(livePhone("واتساب ٠٥٠١٢٣٤٥٦٧")).toBe("+966501234567"); expect(livePhone("عمري 30 وطولي 170")).toBe(""); });
+  it("يتوقف عن إعادة الاتصال عند الإطفاء أو الرفض أو انتهاء المحاولات", () => { expect(reconnectDelay(0, 1006, true)).toBe(2000); expect(reconnectDelay(5, 1006, true)).toBe(30000); expect(reconnectDelay(6, 1006, true)).toBeUndefined(); expect(reconnectDelay(0, 1006, false)).toBeUndefined(); expect(reconnectDelay(0, 1008, true)).toBeUndefined(); expect(reconnectDelay(0, 1000, true)).toBeUndefined(); });
+});
