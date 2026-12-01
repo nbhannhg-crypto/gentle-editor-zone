@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import { toast } from "sonner";
-import { DEFAULT_PLUS, insertLead, makeLiveLead, matchInstant, PlusEventGuard, vipReply, type LiveEvent, type LiveLead, type PlusConfig } from "@/lib/live-plus";
+import { DEFAULT_PLUS, insertLead, isLeadComment, makeLiveLead, matchInstant, normalizeLiveText, PlusEventGuard, vipReply, type LiveEvent, type LiveLead, type PlusConfig } from "@/lib/live-plus";
 
 type Snapshot = { config: PlusConfig; leads: LiveLead[] };
 const KEY = "live_plus_v1";
@@ -57,14 +57,14 @@ export function useLivePlus(storeId: string | undefined, enqueue: (label: string
   const onEvent = (event: LiveEvent): boolean => {
     if (!enabledRef.current) return false;
     const c = configRef.current;
-    if (event.type === "comment" && c.capture && /عريس|عروس|عروسة|مواصفاتي|ابي اتزوج|أبي أتزوج/.test(event.text ?? "")) capture(event);
+    if (event.type === "comment" && c.capture && isLeadComment(event.text ?? "")) capture(event);
     if (event.type === "comment" && c.instant) {
       const rule = matchInstant(event.text ?? "", c.rules);
       if (rule) { if (guard.current.accept(event, rule.id, c.cooldown)) { enqueueRef.current(`⚡ ${rule.title}`, rule.reply, true); setLastReply(rule.title); } return true; }
     }
     const reply = c.vip ? vipReply(event, c) : undefined;
     if (reply) { if (guard.current.accept(event, "vip", c.cooldown)) { enqueueRef.current("🎁 شكر خاص", reply, true); setLastReply("شكر خاص للهدية"); } return true; }
-    if (event.type === "gift" && c.vip && event.giftFinished === false && c.vipGifts.some((g) => g.toLowerCase() === event.gift?.toLowerCase())) return true;
+    if (event.type === "gift" && c.vip && event.giftFinished === false && c.vipGifts.some((g) => normalizeLiveText(g) === normalizeLiveText(event.gift ?? ""))) return true;
     return false;
   };
   return { enabled, enabledRef, config, configRef, leads, loaded, saveState, lastReply, updateConfig, updateLead, capture, onEvent, retrySave: persist,

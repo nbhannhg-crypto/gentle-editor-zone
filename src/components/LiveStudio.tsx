@@ -11,9 +11,12 @@ import { STUDIO_VOICES } from "@/lib/studio-voices";
 import { QuickVoiceBoard } from "@/components/QuickVoiceBoard";
 import { SpecsBoard } from "@/components/SpecsBoard";
 import { VOICE_MODELS, type VoiceModel, getStudioVoice } from "@/lib/voice-model";
+import { LiveStudioPlus } from "@/components/LiveStudioPlus";
+import { useLivePlus } from "@/lib/use-live-plus";
+import { reconnectDelay, type LiveEvent } from "@/lib/live-plus";
 
 type EvType = "comment" | "gift" | "follow" | "like" | "join" | "share";
-type Ev = { id: string; type: EvType; user: string; text?: string; gift?: string; count?: number; at: number; sim?: boolean; raw?: string };
+type Ev = LiveEvent;
 type QItem = { id: string; label: string; text: string; status: "thinking" | "ready" | "speaking" | "error" };
 
 const LS = "live_studio_v1";
@@ -82,7 +85,7 @@ function parseEuler(m: any): Ev | { viewers: number } | null {
   const t = String(m?.type ?? m?.event ?? "").replace(/^Webcast/, "").replace(/Message$/, "").toLowerCase();
   const d = m?.data ?? m; const u = d?.user ?? {}; const user = cleanName(String(u.nickname || ""), String(u.uniqueId || "")); const at = Date.now(); const raw = `${u.uniqueId ?? ""}|${u.nickname ?? ""}`;
   if (t === "chat") return { id: uid(), raw, type: "comment", user, text: String(d.comment ?? ""), at };
-  if (t === "gift") return { id: uid(), raw, type: "gift", user, gift: String(d.giftDetails?.giftName ?? d.giftName ?? "هدية"), count: Number(d.repeatCount ?? 1) || 1, at };
+  if (t === "gift") return { id: uid(), raw, type: "gift", user, gift: String(d.giftDetails?.giftName ?? d.giftName ?? "هدية"), count: Number(d.repeatCount ?? 1) || 1, at, ...(typeof d.repeatEnd === "boolean" ? { giftFinished: d.repeatEnd } : {}) };
   if (t === "like") return { id: uid(), raw, type: "like", user, count: Number(d.likeCount ?? d.count ?? 1) || 1, at };
   if (t === "member") return { id: uid(), raw, type: "join", user, at };
   if (t === "follow" || t === "social") return { id: uid(), raw, type: t === "social" ? "share" : "follow", user, at };
@@ -90,7 +93,7 @@ function parseEuler(m: any): Ev | { viewers: number } | null {
   return null;
 }
 
-export function LiveStudio() {
+export function LiveStudio({ storeId }: { storeId?: string }) {
   const [s, setS] = useState<S>(DEF);
   const [tab, setTab] = useState<"settings" | "persona" | "sim">("sim");
   const [conn, setConn] = useState<"idle" | "connecting" | "connected" | "error">("idle");
@@ -118,6 +121,11 @@ export function LiveStudio() {
   const speak = useServerFn(fishSpeak);
   const smart = useServerFn(smartReply);
   const ws = useRef<WebSocket | null>(null);
+  const connectionDesired = useRef(false);
+  const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retryAttempt = useRef(0);
+  const [retryIn, setRetryIn] = useState(0);
+  const openConnectionRef = useRef<() => void>(() => {});
   const audio = useRef<HTMLAudioElement | null>(null);
   const player = useRef<HTMLAudioElement | null>(null);
   const unlocked = useRef(false);
@@ -143,7 +151,7 @@ export function LiveStudio() {
   useEffect(() => { try { const j = JSON.parse(localStorage.getItem(LS) || "{}"); setS((p) => ({ ...p, ...j, persona: { ...p.persona, ...j.persona }, voice: { ...p.voice, ...j.voice }, auto: { ...p.auto, ...j.auto }, filters: { ...p.filters, ...j.filters }, tpl: { ...p.tpl, ...j.tpl } })); } catch { /* */ } }, []);
   useEffect(() => { const sv = getStudioVoice(); if (sv) setS((p) => ({ ...p, voice: { ...p.voice, id: sv } })); }, []);
   useEffect(() => { try { localStorage.setItem(LS, JSON.stringify(s)); } catch { /* */ } }, [s]);
-  useEffect(() => () => { ws.current?.close(); audio.current?.pause(); }, []);
+  useEffect(() => () => { connectionDesired.current = false; if (retryTimer.current) clearTimeout(retryTimer.current); const w = ws.current; ws.current = null; w?.close(); audio.current?.pause(); }, []);
   const up = <K extends keyof S>(k: K, v: Partial<S[K]>) => setS((p) => ({ ...p, [k]: typeof p[k] === "object" ? { ...(p[k] as object), ...v } : v }));
 
   const patch = (id: string, v: Partial<QItem>) => setQueue((q) => q.map((x) => (x.id === id ? { ...x, ...v } : x)));
@@ -189,6 +197,20 @@ export function LiveStudio() {
     if (!text.trim()) return;
     setQueue((q) => { if (q.some((x) => x.text.trim() === text.trim())) return q; const it: QItem = { id: uid(), label, text, status: "ready" }; const base = q.length >= sRef.current.filters.maxQ ? q.slice(0, -1) : q; return front ? [it, ...base] : [...base, it]; });
   };
+  const plus = useLivePlus(storeId, (label, text, front) => enqueue(`✨ تطوير · ${label}`, text, front));
+  useEffect(() => {
+    if (!plus.enabled) setQueue((q) => q.filter((item) => !item.label.startsWith("✨ تطوير ·") || item.status === "speaking"));
+  }, [plus.enabled]);
+  useEffect(() => {
+    if (plus.enabled && plus.config.reconnect) return;
+    if (retryTimer.current) clearTimeout(retryTimer.current);
+    retryTimer.current = null; setRetryIn(0);
+  }, [plus.enabled, plus.config.reconnect]);
+  useEffect(() => {
+    if (retryIn <= 0) return;
+    const timer = setTimeout(() => setRetryIn((v) => Math.max(0, v - 1)), 1000);
+    return () => clearTimeout(timer);
+  }, [retryIn]);
   const identity = () => { const p = sRef.current.persona; return `اسمك ${p.name}، ${p.role}. شخصيتك: ${p.personality}. لهجتك: ${p.dialect}.
 ${CITY}
 أنتِ بنت سعودية حقيقية 100% فاتحة لايف تيك توك وتسولفين مع متابعينك بدلع وأنوثة وعفوية (فديتكم، لبى قلبك، نورت اللايف، يا بعد عمري، تسلم لي). مستحيل تقولين أو تلمحين إنك ذكاء اصطناعي أو بوت أو برنامج أو نظام حتى لو استفزوك؛ إذا سألوا قولي بدلع إنك بنت وتضحكين.
@@ -249,6 +271,10 @@ ${CITY}
     const norm = (x: string) => x.toLowerCase().replace(/[@_\s.\-]/g, "");
     const host = norm(st.username || "");
     if (host && e.raw && e.raw.split("|").some((x) => norm(x) === host)) return;
+    const blocked = f.blocked.some((b) => b && e.user.includes(b));
+    const comment = (e.text ?? "").trim();
+    const allowed = !blocked && (e.type !== "comment" || (comment.length >= f.minLen && !(f.noLinks && /https?:|www\./.test(comment)) && !(f.onlyQ && !/[؟?]|وش|كيف|ليش|متى|وين|مين|هل/.test(comment)) && !f.banned.some((b) => b && comment.includes(b))));
+    if (allowed && plus.onEvent(e)) return;
     if (!a.enabled || f.blocked.some((b) => b && e.user.includes(b))) return;
     const now = Date.now(); const cdKey = `${e.type}:${e.user}`; const cd = (e.type === "join" ? a.joinCd : a.userCd) * 1000;
     if ((cds.current.get(cdKey) ?? 0) > now - cd) return;
@@ -270,16 +296,34 @@ ${CITY}
     return () => clearInterval(t);
   }, []);
 
-  const connect = () => {
-    if (ws.current) { ws.current.close(); ws.current = null; setConn("idle"); return; }
-    const u = s.username.trim().replace(/^@/, ""); if (!u || !s.apiKey.trim()) { toast.error("اكتب اسم الحساب ومفتاح Euler Stream من الإعدادات"); setTab("settings"); return; }
+  const openConnection = () => {
+    if (ws.current || !connectionDesired.current) return;
+    const settings = sRef.current;
+    const u = settings.username.trim().replace(/^@/, ""); if (!u || !settings.apiKey.trim()) { connectionDesired.current = false; toast.error("اكتب اسم الحساب ومفتاح Euler Stream من الإعدادات"); setTab("settings"); return; }
     setConn("connecting");
-    const w = new WebSocket(`wss://ws.eulerstream.com?uniqueId=${encodeURIComponent(u)}&apiKey=${encodeURIComponent(s.apiKey.trim())}`);
+    const w = new WebSocket(`wss://ws.eulerstream.com?uniqueId=${encodeURIComponent(u)}&apiKey=${encodeURIComponent(settings.apiKey.trim())}`);
     ws.current = w;
-    w.onopen = () => { setConn("connected"); toast.success("اتصلنا بالبث 🔴"); };
-    w.onerror = () => setConn("error");
-    w.onclose = (ev) => { if (ws.current === w) ws.current = null; setConn((c) => (c === "error" ? c : "idle")); if (ev.reason) toast.error(ev.reason); };
-    w.onmessage = (ev) => { try { const d = JSON.parse(ev.data); for (const m of Array.isArray(d?.messages) ? d.messages : [d]) { const p = parseEuler(m); if (!p) continue; if ("viewers" in p) setViewers(p.viewers); else handleRef.current(p); } } catch { /* */ } };
+    let openedAt = 0;
+    w.onopen = () => { if (ws.current !== w) return; openedAt = Date.now(); setConn("connected"); setRetryIn(0); toast.success("اتصلنا بالبث 🔴"); };
+    w.onerror = () => { if (ws.current === w) setConn("error"); };
+    w.onclose = (ev) => {
+      if (ws.current !== w) return;
+      ws.current = null; setConn((c) => (c === "error" ? c : "idle")); if (ev.reason) toast.error(ev.reason);
+      if (openedAt && Date.now() - openedAt >= 10000) retryAttempt.current = 0;
+      const delay = reconnectDelay(retryAttempt.current, ev.code, connectionDesired.current && plus.enabledRef.current && plus.configRef.current.reconnect);
+      if (delay === undefined) return;
+      retryAttempt.current++; setRetryIn(delay / 1000);
+      retryTimer.current = setTimeout(() => { retryTimer.current = null; setRetryIn(0); if (connectionDesired.current && plus.enabledRef.current && plus.configRef.current.reconnect) openConnectionRef.current(); }, delay);
+    };
+    w.onmessage = (ev) => { if (ws.current !== w) return; try { const d = JSON.parse(ev.data); for (const m of Array.isArray(d?.messages) ? d.messages : [d]) { const p = parseEuler(m); if (!p) continue; if ("viewers" in p) setViewers(p.viewers); else handleRef.current(p); } } catch { /* */ } };
+  };
+  openConnectionRef.current = openConnection;
+  const connect = () => {
+    if (ws.current || retryTimer.current) {
+      connectionDesired.current = false; if (retryTimer.current) clearTimeout(retryTimer.current); retryTimer.current = null; setRetryIn(0);
+      const w = ws.current; ws.current = null; w?.close(); setConn("idle"); return;
+    }
+    connectionDesired.current = true; retryAttempt.current = 0; openConnection();
   };
 
   const talk = (mode: "exact" | "ai" = "exact") => {
@@ -333,6 +377,12 @@ ${CITY}
 
   return (
     <div className="space-y-4 pb-20">
+      <LiveStudioPlus controller={plus} events={events} speaking={queue.find((q) => q.status === "speaking")?.text ?? ""} queueCount={queue.length} connected={conn} retryIn={retryIn} paused={paused} listening={listening}
+        onTalk={() => talk("exact")} onPause={() => setPaused((p) => !p)} onSkip={skip}
+        onUnlock={() => { unlockAudio(); setNeedTap(false); setPaused(false); pausedRef.current = false; setTimeout(pump, 150); }}
+        onReply={(e) => void ai(`💬 ${e.user}`, `${e.user} كتب: ${e.text}. ردي عليه.`, true)}
+        onSay={(text) => { unlockAudio(); enqueue("⚡ تطوير البث", text, true); }}
+        onPrepare={async (texts) => { for (const text of texts) { if (!plus.enabledRef.current) throw new Error("توقف التجهيز لأن التطوير مطفي"); await getSrc(text); } }} />
       <section className={`${card} space-y-3`}>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div><h2 className="font-display text-xl">🔴 استوديو البث الذكي</h2><p className="text-xs text-muted-foreground">موظفتك ترد على بث تيك توك بصوت من أصوات موقعك</p></div>
@@ -340,7 +390,7 @@ ${CITY}
         </div>
         <div className="flex flex-wrap gap-2">
           <Input value={s.username} onChange={(e) => up("username", e.target.value as never)} placeholder="@username" className="flex-1 min-w-[140px]" dir="ltr" />
-          <Button onClick={connect} variant={ws.current ? "secondary" : "default"}>{ws.current ? "⏹ قطع" : "🔗 اتصال بالبث"}</Button>
+          <Button onClick={connect} variant={ws.current || retryIn > 0 ? "secondary" : "default"}>{ws.current || retryIn > 0 ? "⏹ قطع" : "🔗 اتصال بالبث"}</Button>
         </div>
         <Toggle label="🤖 الرد التلقائي" v={s.auto.enabled} on={(b) => up("auto", { enabled: b })} />
         <div className="grid grid-cols-3 gap-2 text-center text-xs sm:grid-cols-6">

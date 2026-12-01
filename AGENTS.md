@@ -11,6 +11,8 @@
 
 # Technical decisions
 
+- LiveStudio advanced tools live in a separate opt-in controller and panel, sharing the existing voice queue; persist their own store-scoped preference key and cancel bounded reconnect retries on stop or disable — preserve legacy controls and prevent duplicate replies or cross-store leads.
+
 - Phone voice comparison profiles live in a browser-safe helper; the legacy profile stays the default, and natural TTS uses a separate vault synthesis profile so comparison never reuses legacy audio.
 
 - Direct server-fn calls from components (not via useServerFn) must wrap the payload: `myFn({ data: payload })` — plain `myFn(payload)` reaches inputValidator as undefined and fails with "expected object, received undefined".

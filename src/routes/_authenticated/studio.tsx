@@ -81,7 +81,7 @@ function StudioPage() {
         {tab === "library" && <Library lib={lib} was={was} reload={loadLib} onSpent={() => refreshBal()} />}
         {tab === "whatsapp" && <WhatsApp was={was} reload={loadWa} />}
         {tab === "recharge" && store && <Recharge storeId={store.id} />}
-        {tab === "live" && <LiveStudio />}
+        {tab === "live" && <LiveStudio {...(store ? { storeId: store.id } : {})} />}
         {tab === "tiktok" && <TikTokStudio storeId={store?.id} />}
         {tab === "phone" && <WebPhone />}
       </main>
