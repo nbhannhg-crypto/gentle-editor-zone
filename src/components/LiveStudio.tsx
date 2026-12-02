@@ -10,6 +10,9 @@ import { fishSpeak, smartReply } from "@/lib/ai.functions";
 import { STUDIO_VOICES } from "@/lib/studio-voices";
 import { QuickVoiceBoard } from "@/components/QuickVoiceBoard";
 import { SpecsBoard } from "@/components/SpecsBoard";
+import { LiveGuestsStrip } from "@/components/LiveGuestsStrip";
+import { makeSpecsBatch, removeSpecsBatch, type SpecSpeech } from "@/lib/live-specs-batch";
+import { Users, Gem, X } from "lucide-react";
 import { VOICE_MODELS, type VoiceModel, getStudioVoice } from "@/lib/voice-model";
 import { LiveStudioPlus } from "@/components/LiveStudioPlus";
 import { useLivePlus } from "@/lib/use-live-plus";
@@ -17,7 +20,7 @@ import { reconnectDelay, type LiveEvent } from "@/lib/live-plus";
 
 type EvType = "comment" | "gift" | "follow" | "like" | "join" | "share";
 type Ev = LiveEvent;
-type QItem = { id: string; label: string; text: string; status: "thinking" | "ready" | "speaking" | "error" };
+type QItem = { id: string; label: string; text: string; status: "thinking" | "ready" | "speaking" | "error"; specId?: string };
 
 const LS = "live_studio_v1";
 const NADA_PERSONA = { name: "أم ندى", role: "خطابة سعودية من المدينة المنورة، موثوقة تدير مساحة تيك توك عن الزواج والنصيب", personality: "رزينة وحنونة مثل الأخت الكبيرة، خفيفة ظل، كلامها دافئ ومطمئن، ترحب بكل شخص باسمه، تسولف قصص نصيب وتوفيق بدون أسماء، وتفتح نقاشات عن الزواج والتفاهم.", dialect: "سعودية نجدية أصيلة", rules: "لا تذكرين أسعار أو مبالغ أبداً إلا إذا سُئلتِ مباشرة. ركزي على الستر والحلال والأمانة وحفظ أسرار الناس. التسجيل عن طريق الرابط في البايو أو الواتساب فقط. لا تذكرين أسماء حقيقية في القصص.", topicStyle: "تبدأ بقصة نصيب قصيرة أو موقف لطيف من الخطوبة ثم تسأل الحضور عن رأيهم.", topics: ["قصة اثنين ترددوا وتوفقوا", "أهم صفة في شريك الحياة", "فارق العمر عائق أو لا؟", "أغرب شرط سمعتوه بالزواج", "موقف مضحك في الشوفة الشرعية", "نصيحة للمقبلين على الزواج"], avatar: "" };
@@ -105,6 +108,11 @@ export function LiveStudio({ storeId }: { storeId?: string }) {
   const [paused, setPaused] = useState(false);
   const [muted, setMuted] = useState(false); const mutedRef = useRef(false);
   const [topOpen, setTopOpen] = useState(true);
+  const [guestsFloating, setGuestsFloating] = useState(false);
+  const [specsFloating, setSpecsFloating] = useState(false);
+  const activeItem = useRef<string | null>(null);
+  const cancelPlayback = useRef<(() => void) | null>(null);
+  const cancelledItems = useRef(new Set<string>());
   const [fabPos, setFabPos] = useState({ x: 8, y: 160 }); const [writeOpen, setWriteOpen] = useState(false); const [fabText, setFabText] = useState("");
   const drag = useRef<{ dx: number; dy: number; moved: boolean } | null>(null);
   const [listening, setListening] = useState(false);
@@ -169,33 +177,39 @@ export function LiveStudio({ storeId }: { storeId?: string }) {
     if (playing.current || pausedRef.current) return;
     const next = qRef.current.find((x) => x.status === "ready");
     if (!next) return;
-    playing.current = true; patch(next.id, { label: next.label.replace(/^⏳ تجهيز الصوت… /, "") });
+    playing.current = true; activeItem.current = next.id; patch(next.id, { label: next.label.replace(/^⏳ تجهيز الصوت… /, "") });
+    let blocked = false;
     try {
       const v = sRef.current.voice;
-      const src = await getSrc(next.text);
+      const stopped = new Promise<null>((resolve) => { cancelPlayback.current = () => resolve(null); });
+      const src = await Promise.race([getSrc(next.text), stopped]);
+      if (src === null || cancelledItems.current.has(next.id)) return;
       pre.current.delete(next.text);
       // ⚡ جهّز الجملة اللي بعدها الحين عشان ما يصير سكوت بين الجمل
       const after = qRef.current.find((x) => x.status === "ready" && x.id !== next.id && x.text);
       if (after) void getSrc(after.text).catch(() => {});
       const a = player.current ?? new Audio(); player.current = a; a.onended = a.onerror = a.onplaying = null; a.src = src; audio.current = a; a.volume = Math.max(0.05, Math.min(1, v.volume ?? 1)); a.muted = mutedRef.current; a.onplaying = () => { unlocked.current = true; setNeedTap(false); patch(next.id, { status: "speaking" }); };
       if (v.device && "setSinkId" in a) await (a as any).setSinkId(v.device).catch(() => {});
+      if (cancelledItems.current.has(next.id)) return;
       // 🛡️ مؤقت أمان + لو المتصفح رفض التشغيل ما نتخطى الجملة
-      const ok = await new Promise<boolean>((res) => { const max = setTimeout(() => { a.pause(); res(true); }, Math.max(60000, next.text.length * 600)); const done = () => { clearTimeout(max); res(true); }; let tries = 0; a.onended = done; a.onerror = () => { if (tries++ < 2) { const t = a.currentTime; setTimeout(() => { a.load(); a.currentTime = Math.max(0, t - 0.3); void a.play().catch(() => {}); }, 300); } else done(); }; a.play().catch(() => { clearTimeout(max); res(false); }); });
+      const ok = await new Promise<boolean>((res) => { const max = setTimeout(() => { a.pause(); res(true); }, Math.max(60000, next.text.length * 600)); const done = () => { clearTimeout(max); res(true); }; cancelPlayback.current = () => { a.pause(); done(); }; let tries = 0; a.onended = done; a.onerror = () => { if (tries++ < 2) { const t = a.currentTime; setTimeout(() => { if (cancelledItems.current.has(next.id) || activeItem.current !== next.id) return; a.load(); a.currentTime = Math.max(0, t - 0.3); void a.play().catch(() => {}); }, 300); } else done(); }; a.play().catch(() => { clearTimeout(max); res(false); }); });
       a.onended = a.onerror = a.onplaying = null; a.pause(); a.removeAttribute("src"); a.load(); // 🔇 إغلاق المسار = لا وشيش
       
-      if (!ok) { playing.current = false; setNeedTap(true); setPaused(true); toast.error("المتصفح منع الصوت — اضغط «🔊 تفعيل الصوت»"); return; }
+      if (!ok && !cancelledItems.current.has(next.id)) { blocked = true; playing.current = false; setNeedTap(true); setPaused(true); toast.error("المتصفح منع الصوت — اضغط «🔊 تفعيل الصوت»"); return; }
       recent.current = [next.text, ...recent.current].slice(0, 6);
       history.current = [...history.current, { who: "a" as const, t: next.text.slice(0, 400) }].slice(-8);
-    } catch (e) { toast.error((e as Error).message); }
-    setQueue((q) => q.filter((x) => x.id !== next.id));
-    playing.current = false; lastAct.current = Date.now();
-    setTimeout(pump, 50);
+    } catch (e) { if (!cancelledItems.current.has(next.id)) toast.error((e as Error).message); }
+    finally {
+      if (!blocked) setQueue((q) => q.filter((x) => x.id !== next.id));
+      cancelledItems.current.delete(next.id); activeItem.current = null; cancelPlayback.current = null;
+      playing.current = false; lastAct.current = Date.now(); setTimeout(pump, 50);
+    }
   };
   useEffect(() => { void pump(); }, [queue, paused]);
 
   const enqueue = (label: string, text: string, front = false) => {
     if (!text.trim()) return;
-    setQueue((q) => { if (q.some((x) => x.text.trim() === text.trim())) return q; const it: QItem = { id: uid(), label, text, status: "ready" }; const base = q.length >= sRef.current.filters.maxQ ? q.slice(0, -1) : q; return front ? [it, ...base] : [...base, it]; });
+    setQueue((q) => { if (q.some((x) => x.text.trim() === text.trim())) return q; const it: QItem = { id: uid(), label, text, status: "ready" }; const removable = q.map((x) => !x.specId && x.id !== activeItem.current).lastIndexOf(true); const base = q.length >= sRef.current.filters.maxQ && removable >= 0 ? q.filter((_, i) => i !== removable) : q; return front ? [it, ...base] : [...base, it]; });
   };
   const plus = useLivePlus(storeId, (label, text, front) => enqueue(`✨ تطوير · ${label}`, text, front));
   useEffect(() => {
@@ -226,7 +240,7 @@ ${CITY}
     lastAi.current = Date.now();
     const id = uid();
     const CAP = 5;
-    setQueue((q) => { let base = q; if (!story) { while (base.filter((x) => x.status === "ready" || x.status === "error").length >= CAP) { const k = base.findIndex((x) => x.status === "ready" || x.status === "error"); base = [...base.slice(0, k), ...base.slice(k + 1)]; } } return [...(front ? [] : base), { id, label, text: "", status: "thinking" as const }, ...(front ? base : [])]; });
+    setQueue((q) => { let base = q; if (!story) { while (base.filter((x) => !x.specId && x.id !== activeItem.current && (x.status === "ready" || x.status === "error")).length >= CAP) { const k = base.findIndex((x) => !x.specId && x.id !== activeItem.current && (x.status === "ready" || x.status === "error")); base = [...base.slice(0, k), ...base.slice(k + 1)]; } } return [...(front ? [] : base), { id, label, text: "", status: "thinking" as const }, ...(front ? base : [])]; });
     try {
       const r = await smart({ data: { customer: prompt.slice(0, 1000), product: "", rules: [], mood: story ? "story" : "call", identity: story ? storyIdentity() + (spellRef.current ? SPELL_RULE : "") : identity() + (spellRef.current ? SPELL_RULE : ""), history: story ? [] : history.current } });
       history.current = [...history.current, { who: "c" as const, t: prompt.slice(0, 400) }].slice(-8);
@@ -375,6 +389,25 @@ ${CITY}
     <label className="text-xs text-muted-foreground">{label}<Input type="number" value={v} onChange={(e) => on(Number(e.target.value) || 0)} className="mt-1" /></label>
   );
 
+  const startSpecs = (items: SpecSpeech[], selected: string[]) => {
+    unlockAudio(); setPaused(false); pausedRef.current = false;
+    setQueue((q) => [...q, ...makeSpecsBatch(items, selected, q)]);
+  };
+  const stopSpecs = (selected?: string[]) => {
+    const removed = qRef.current.filter((item) => item.specId && (!selected || selected.includes(item.specId)));
+    for (const item of removed) cancelledItems.current.add(item.id);
+    const next = removeSpecsBatch(qRef.current, selected); qRef.current = next; setQueue(next);
+    if (removed.some((item) => item.id === activeItem.current)) cancelPlayback.current?.();
+  };
+  const guestActions = {
+    events,
+    onWelcome: (e: Ev) => enqueue(`👋 ${e.user}`, withName(rnd(WELCOME_ONE), e.user), true),
+    onThanks: (e: Ev) => enqueue(`🙏 ${e.user}`, `الله يجزاك خير يا ${e.user}، تشرفنا فيك`, true),
+    onAccept: (e: Ev) => enqueue(`🎤 ${e.user}`, `حياك الله يا ${e.user}، المايك معك تفضل عرفنا بنفسك`, true),
+    onAsk: (e: Ev) => { void ai(`💍 ${e.user}`, `جهزي كلام قصير باسم ${e.user} تسألينه عن مواصفاته وشروطه للزواج.`, true); },
+    onReply: (e: Ev) => { void ai(`💬 ${e.user}`, `${e.user} كتب في التعليق: «${e.text}». ردي عليه باسمه على نفس كلامه رد قصير.`, true); },
+  };
+
   return (
     <div className="space-y-4 pb-20">
       <LiveStudioPlus controller={plus} events={events} speaking={queue.find((q) => q.status === "speaking")?.text ?? ""} queueCount={queue.length} connected={conn} retryIn={retryIn} paused={paused} listening={listening}
@@ -431,25 +464,16 @@ ${CITY}
       </div>
       <section className={card}>
         <div className="mb-1 flex items-center justify-between"><h3 className="text-sm font-semibold">🙋 القستات والداخلين</h3><span className="text-[10px] text-muted-foreground">آخر {Math.min(events.length, 8)}</span></div>
-        <div className="flex gap-1.5 overflow-x-auto pb-1">
-          {events.filter((e) => e.type === "join" || e.type === "comment" || e.type === "gift").slice(0, 8).map((e) => { const req = e.type === "comment" && /قست|مايك|ابي اطلع|أبي أطلع|ارفع/.test(e.text ?? ""); return (
-            <div key={e.id} className={`w-44 shrink-0 rounded-xl border p-1.5 text-xs ${req ? "border-primary bg-primary/10" : "bg-background"}`}>
-              <div className="truncate font-bold">{req ? "🙋 يطلب قست: " : ICON[e.type]} {e.user}</div>
-              {e.text && <div className="truncate text-[10px] text-muted-foreground">{e.text}</div>}
-              <div className="mt-1 grid grid-cols-2 gap-1 text-[10px]">
-                <button onClick={() => enqueue(`👋 ${e.user}`, withName(rnd(WELCOME_ONE), e.user), true)} className="rounded border py-1">👋 رحبي</button>
-                <button onClick={() => enqueue(`🙏 ${e.user}`, `الله يجزاك خير يا ${e.user}، تشرفنا فيك`, true)} className="rounded border py-1">🙏 اشكريه</button>
-                <button onClick={() => enqueue(`🎤 ${e.user}`, `حياك الله يا ${e.user}، المايك معك تفضل عرفنا بنفسك`, true)} className="rounded border py-1">🎤 اقبلي</button>
-                <button onClick={() => void ai(`💍 ${e.user}`, `جهزي كلام قصير باسم ${e.user} تسألينه عن مواصفاته وشروطه للزواج.`, true)} className="rounded border py-1">💍 اسأليه</button>
-                {e.text && <button onClick={() => void ai(`💬 ${e.user}`, `${e.user} كتب في التعليق: «${e.text}». ردي عليه باسمه على نفس كلامه رد قصير.`, true)} className="col-span-2 rounded border border-primary py-1 font-bold">💬 ردي عليه</button>}
-              </div>
-            </div>); })}
-          {events.length === 0 && <p className="py-2 text-xs text-muted-foreground">لما يدخل أحد أو يطلب قست يطلع هنا</p>}
-        </div>
+        <LiveGuestsStrip {...guestActions} />
       </section>
       <div className="grid gap-3 lg:grid-cols-2">
 
-      <SpecsBoard onSay={(t) => enqueue("💍 مواصفات", t, true)} />
+      <div className={specsFloating ? `fixed left-14 right-2 bottom-20 z-50 mx-auto flex max-w-2xl flex-col overflow-hidden rounded-lg border bg-background shadow-lg ${guestsFloating ? "top-56 md:top-[22rem]" : "top-28"}` : "min-w-0"}>
+        {specsFloating && <div className="flex shrink-0 items-center justify-between border-b px-2 py-1"><span className="text-xs font-bold">💍 المواصفات والنطق</span><Button size="icon" variant="ghost" aria-label="إخفاء شريط المواصفات" onClick={() => setSpecsFloating(false)}><X /></Button></div>}
+        <div className={specsFloating ? "min-h-0 flex-1" : ""}>
+          <SpecsBoard floating={specsFloating} onSay={(t) => enqueue("💍 مواصفات", t, true)} onBatch={startSpecs} onStopBatch={stopSpecs} activeSpecIds={queue.flatMap((item) => item.specId ? [item.specId] : [])} />
+        </div>
+      </div>
       {<QuickVoiceBoard voice={s.voice} speak={speak as never} onSay={(t) => enqueue("⚡ صوت محفوظ", t, true)} onSmart={(l, p) => void ai(l, p, true)} />}
 
       {(
@@ -599,15 +623,21 @@ ${CITY}
           </section>
         </div>
       )}
-      <div className="fixed z-50 flex flex-col gap-1 rounded-full border bg-background/90 p-1 shadow-lg backdrop-blur" style={{ left: fabPos.x, top: fabPos.y }}>
+      {guestsFloating && <section aria-label="شريط القستات العائم" className={`fixed left-14 right-2 top-28 z-50 mx-auto flex max-w-2xl flex-col overflow-hidden rounded-lg border bg-background p-2 shadow-lg ${specsFloating ? "h-24 md:h-52" : "max-h-[calc(100dvh-12rem)]"}`}>
+        <div className="flex shrink-0 items-center justify-between"><h3 className="text-xs font-bold">🙋 القستات والداخلين</h3><Button size="icon" variant="ghost" aria-label="إخفاء شريط القستات" onClick={() => setGuestsFloating(false)}><X /></Button></div>
+        <div className="min-h-0 overflow-y-auto overscroll-contain"><LiveGuestsStrip {...guestActions} /></div>
+      </section>}
+      <div className="fixed z-[60] max-h-[calc(100dvh-6rem)] overflow-y-auto flex flex-col gap-1 rounded-full border bg-background/90 p-1 shadow-lg backdrop-blur" style={{ left: fabPos.x, top: fabPos.y }}>
         <div className="cursor-grab touch-none select-none text-center text-xs text-muted-foreground" title="اسحبني"
           onPointerDown={(e) => { (e.target as HTMLElement).setPointerCapture(e.pointerId); drag.current = { dx: e.clientX - fabPos.x, dy: e.clientY - fabPos.y, moved: false }; }}
-          onPointerMove={(e) => { if (!drag.current) return; setFabPos({ x: Math.max(0, Math.min(window.innerWidth - 44, e.clientX - drag.current.dx)), y: Math.max(0, Math.min(window.innerHeight - 220, e.clientY - drag.current.dy)) }); }}
+          onPointerMove={(e) => { if (!drag.current) return; setFabPos({ x: Math.max(0, Math.min(window.innerWidth - 44, e.clientX - drag.current.dx)), y: Math.max(0, Math.min(window.innerHeight - 320, e.clientY - drag.current.dy)) }); }}
           onPointerUp={() => { drag.current = null; }}>⠿</div>
         <button title="انطقي (يدور المحفوظ أو يولد)" onClick={() => talk("exact")} disabled={listening} className={`h-9 w-9 rounded-full text-base ${listening ? "animate-pulse bg-destructive text-destructive-foreground" : "bg-primary text-primary-foreground"}`}>🎙️</button>
         <button title="اكتب وتنطق" onClick={() => setWriteOpen((o) => !o)} className="h-9 w-9 rounded-full bg-muted text-base">✍️</button>
         <button title="الرد التلقائي على التعليقات" onClick={() => { const b = !s.auto.comments; up("auto", { comments: b }); toast.success(b ? "الردود شغالة" : "الردود موقفة"); }} className={`h-9 w-9 rounded-full text-base ${s.auto.comments ? "bg-primary text-primary-foreground" : "bg-muted"}`}>💬</button>
         <button title="تشغيل/إيقاف النطق" onClick={() => setPaused((p) => !p)} className={`h-9 w-9 rounded-full text-base ${paused ? "bg-primary text-primary-foreground" : "bg-muted"}`}>{paused ? "▶" : "⏸"}</button>
+        <Button size="icon" variant={guestsFloating ? "default" : "secondary"} className="shrink-0 rounded-full" title="إظهار أو إخفاء القستات والداخلين" aria-label="شريط القستات والداخلين" aria-pressed={guestsFloating} onClick={() => setGuestsFloating((v) => !v)}><Users /></Button>
+        <Button size="icon" variant={specsFloating ? "default" : "secondary"} className="shrink-0 rounded-full" title="إظهار أو إخفاء المواصفات والنطق" aria-label="شريط المواصفات والنطق" aria-pressed={specsFloating} onClick={() => setSpecsFloating((v) => !v)}><Gem /></Button>
         <button title="كتم البث" onClick={() => { const m = !muted; setMuted(m); mutedRef.current = m; if (player.current) player.current.muted = m; if (audio.current) audio.current.muted = m; toast(m ? "🔇 انكتم البث" : "🔊 رجع الصوت"); }} className={`h-9 w-9 rounded-full text-base ${muted ? "bg-destructive text-destructive-foreground" : "bg-muted"}`}>{muted ? "🔇" : "🔊"}</button>
       </div>
       {writeOpen && <div className="fixed inset-x-2 bottom-16 z-50 mx-auto flex max-w-xl gap-1.5 rounded-xl border bg-background p-2 shadow-lg">

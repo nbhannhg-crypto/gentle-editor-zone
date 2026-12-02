@@ -1,4 +1,7 @@
 import { useEffect, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { Play, Square, ListChecks, X } from "lucide-react";
+import type { SpecSpeech } from "@/lib/live-specs-batch";
 import { toast } from "sonner";
 import { announceSpecs } from "@/lib/ai.functions";
 import { loadPref, savePref } from "@/lib/ui-prefs";
@@ -9,10 +12,17 @@ type Spec = { id: string; n: number; gender: "bride" | "groom"; title: string; s
 type FormRow = { id: string; code: string; gender: string; status: string; data: Record<string, string> };
 const KEY = "live_specs";
 const FIELDS: [string, string][] = [["age", "العمر"], ["city", "المدينة"], ["nationality", "الجنسية"], ["marital", "الحالة"], ["kids", "الأطفال"], ["type", "نوع الزواج"], ["height", "الطول"], ["weight", "الوزن"], ["edu", "التعليم"], ["job", "الوظيفة"], ["religion", "الالتزام"], ["traits", "الصفات"], ["about", "نبذة"], ["pAge", "العمر المطلوب"], ["pCity", "المدينة المطلوبة"], ["pTerms", "الشروط"], ["pNo", "لا يقبل"]];
-const formText = (r: FormRow) => FIELDS.filter(([k]) => r.data?.[k]?.trim()).map(([k, l]) => `${l}: ${r.data[k]!.trim()}`).join("\n");
+const formText = (r: FormRow) => FIELDS.filter(([k]) => r.data?.[k]?.trim()).map(([k, l]) => `${l}: ${(r.data[k] ?? "").trim()}`).join("\n");
 
 // 💍 شريط مواصفات العرسان: الصق ← (بذكاء أو بدون) ← زر محفوظ ينطق فوراً
-export function SpecsBoard({ onSay }: { onSay: (text: string) => void }) {
+export function SpecsBoard({ onSay, onBatch, onStopBatch, activeSpecIds = [], floating = false }: {
+  onSay: (text: string) => void;
+  onBatch?: (items: SpecSpeech[], selected: string[]) => void;
+  onStopBatch?: (selected?: string[]) => void;
+  activeSpecIds?: string[];
+  floating?: boolean;
+}) {
+  const [selected, setSelected] = useState<string[]>([]);
   const [list, setList] = useState<Spec[]>([]);
   const [raw, setRaw] = useState("");
   const [contact, setContact] = useState("");
@@ -65,13 +75,23 @@ export function SpecsBoard({ onSay }: { onSay: (text: string) => void }) {
   };
 
   return (
-    <section className="rounded-xl border p-2 space-y-2">
-      <div className="flex items-center gap-2">
+    <section className={floating ? "flex h-full min-h-0 flex-col gap-2 p-2" : "rounded-xl border p-2 space-y-2"}>
+      <div className="flex shrink-0 items-center gap-2">
         <button onClick={toggle} className="flex-1 text-right text-sm font-semibold">💍 مواصفات العرسان للبث <span className="text-[11px] text-muted-foreground">({list.length})</span></button>
         <button onClick={() => void openForms()} className="rounded-lg border px-2 py-1 text-[11px]">📋 الاستمارات</button>
         <button onClick={toggle} title={open ? "إغلاق" : "فتح"} className="rounded-lg border px-2 py-1 text-xs">{open ? "✕" : "▼"}</button>
       </div>
-      {open && <>
+      {(open || floating) && <>
+        {onBatch && <div className="flex shrink-0 flex-wrap items-center gap-1 border-b bg-background pb-1">
+          <span className="text-[11px]">المحدد: {selected.filter((id) => list.some((item) => item.id === id)).length} · بالدور: {activeSpecIds.length}</span>
+          <Button size="icon" variant="outline" title="تحديد الكل" aria-label="تحديد كل المواصفات" onClick={() => setSelected(list.map((item) => item.id))}><ListChecks /></Button>
+          <Button size="icon" variant="outline" title="إلغاء التحديد" aria-label="إلغاء تحديد المواصفات" onClick={() => setSelected([])}><X /></Button>
+          <Button size="sm" disabled={selected.length === 0} onClick={() => onBatch(list, selected)}><Play /> نطق المحدد</Button>
+          <Button size="sm" variant="outline" disabled={!selected.some((id) => activeSpecIds.includes(id))} onClick={() => onStopBatch?.(selected)}><Square /> وقف المحدد</Button>
+          <Button size="icon" variant="outline" disabled={activeSpecIds.length === 0} title="وقف كل المواصفات" aria-label="وقف كل المواصفات" onClick={() => onStopBatch?.()}><Square /></Button>
+        </div>}
+
+        <div className={floating ? "min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain" : "space-y-2"}>
         {forms && (
           <div className="space-y-1.5 rounded-lg border bg-muted/40 p-1.5">
             <div className="flex gap-1">
@@ -94,7 +114,7 @@ export function SpecsBoard({ onSay }: { onSay: (text: string) => void }) {
           </div>
         )}
         <div className="flex gap-1">
-          <input value={contact} onChange={(e) => setContact(e.target.value)} placeholder="اختياري: جوال أو يوزر (أي منصة)" className="flex-1 rounded-lg border bg-background px-2 py-1 text-xs" />
+          <input value={contact} onChange={(e) => setContact(e.target.value)} placeholder="اختياري: جوال أو يوزر (أي منصة)" className="min-w-0 flex-1 rounded-lg border bg-background px-2 py-1 text-xs" />
           <button onClick={() => contact.trim() && void cp(contact.trim())} className="rounded-lg border px-2 text-xs">📋</button>
         </div>
         <textarea value={raw} onChange={(e) => setRaw(e.target.value)} rows={3} maxLength={4000} placeholder="الصق مواصفات العروسة أو العريس هنا" className="w-full rounded-lg border bg-background px-2 py-1.5 text-sm" />
@@ -105,16 +125,18 @@ export function SpecsBoard({ onSay }: { onSay: (text: string) => void }) {
         </div>
         <button onClick={() => void make()} disabled={busy} className="w-full rounded-lg bg-primary py-1.5 text-xs text-primary-foreground disabled:opacity-50">{busy ? "⏳ يجهز..." : useAi ? "✨ نظّم وانطق واحفظ" : "📝 انطق واحفظ مثل ما هي"}</button>
         {list.length === 0 ? <p className="text-[11px] text-muted-foreground">لا يوجد طلبات محفوظة بعد.</p> : (
-          <div className="max-h-[17rem] space-y-1.5 overflow-y-auto overscroll-contain touch-pan-y pe-1">{list.map((s) => (
+          <div className={floating ? "space-y-1.5 pe-1" : "max-h-[17rem] space-y-1.5 overflow-y-auto overscroll-contain touch-pan-y pe-1"}>{list.map((s) => (
             <div key={s.id} className="rounded-lg border p-1.5">
               <div className="flex items-center gap-1">
+                {onBatch && <input type="checkbox" aria-label={`تحديد مواصفات رقم ${s.n}`} checked={selected.includes(s.id)} onChange={(e) => setSelected((ids) => e.target.checked ? [...ids, s.id] : ids.filter((id) => id !== s.id))} className="size-4 shrink-0 accent-primary" />}
+                {activeSpecIds.includes(s.id) && <Button size="icon" variant="outline" className="size-6 shrink-0" aria-label={`وقف مواصفات رقم ${s.n}`} onClick={() => onStopBatch?.([s.id])}><Square /></Button>}
                 <button onClick={() => onSay(s.speech)} className="flex-1 truncate text-right text-xs font-semibold">🔊 #{s.n} {s.gender === "bride" ? "👰" : "🤵"} {s.title}{s.code ? ` · ${s.code}` : ""}</button>
                 <button onClick={() => { setEditId(s.id); setEditT(s.speech); }} title="تعديل" className="px-1 text-xs">✏️</button>
                 <button onClick={() => void cp(`#${s.n} ${s.title}\n${s.speech}`)} title="نسخ" className="px-1 text-xs">📋</button>
                 <button onClick={() => del(s)} title="حذف" className="px-1 text-xs">🗑️</button>
               </div>
               <div className="mt-1 flex gap-1">
-                <input defaultValue={s.contact ?? ""} onBlur={(e) => e.target.value !== (s.contact ?? "") && setC(s, e.target.value.trim())} placeholder="جوال / يوزر (اختياري)" className="flex-1 rounded border bg-background px-1.5 py-0.5 text-[11px]" />
+                <input defaultValue={s.contact ?? ""} onBlur={(e) => e.target.value !== (s.contact ?? "") && setC(s, e.target.value.trim())} placeholder="جوال / يوزر (اختياري)" className="min-w-0 flex-1 rounded border bg-background px-1.5 py-0.5 text-[11px]" />
                 <button onClick={() => s.contact && void cp(s.contact)} className="rounded border px-1.5 text-[11px]">📋</button>
               </div>
               {editId === s.id ? (
@@ -122,6 +144,7 @@ export function SpecsBoard({ onSay }: { onSay: (text: string) => void }) {
               ) : <><div className="mt-1 flex items-start gap-1 rounded border bg-muted/40 p-1"><p className="min-w-0 flex-1 break-words text-[11px] text-muted-foreground">{s.speech}</p><button onClick={() => void cp(s.speech, "انسخ سكربت النطق")} className="shrink-0 px-1 text-xs">📋</button></div></>}
             </div>))}</div>
         )}
+        </div>
       </>}
     </section>
   );

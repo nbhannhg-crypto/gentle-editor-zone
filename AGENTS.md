@@ -29,3 +29,5 @@
 
 - SMS uses a shared browser-safe segment/number helper and an authenticated owner-only module; save store-scoped drafts before submission, atomically claim them, and use carrier idempotency keys — prevent duplicate billing and preserve uncertain outcomes without automatic retries.
 - SMS senders come from carrier messaging settings, not voice caller IDs; validate domestic/international capabilities before submission, and derive estimates only from delivered messages to the same recipient/sender — avoid unsupported routes and fabricated prices.
+
+- Live guest and specification floating strips toggle independently; keep one mounted SpecsBoard and enqueue selected specifications with specId ownership and cancellable playback — hiding must preserve edits and stopping must not cancel unrelated live replies.
