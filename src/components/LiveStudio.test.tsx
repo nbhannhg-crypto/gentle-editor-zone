@@ -19,6 +19,7 @@ vi.mock("@/components/SpecsBoard", () => ({ SpecsBoard: ({ onBatch, onStopBatch,
   <output data-testid="batch-ids">{activeSpecIds.join(",")}</output>
 </div> }));
 import { LiveStudio } from "./LiveStudio";
+import { HOST_LINES } from "@/lib/live-auto-host";
 
 class TestAudio extends EventTarget {
   src: string; volume = 1; muted = false; currentTime = 0;
@@ -26,13 +27,13 @@ class TestAudio extends EventTarget {
   onended: (() => void) | null = null;
   onerror: (() => void) | null = null;
   constructor(src = "") { super(); this.src = src; }
-  play() { if (this.src === "first-audio" || this.src === "second-audio") { mocks.play(this.src); this.onplaying?.(); } return Promise.resolve(); }
+  play() { if (this.src && !this.src.startsWith("data:")) { mocks.play(this.src); this.onplaying?.(); } return Promise.resolve(); }
   pause() {}
   load() {}
   removeAttribute() {}
 }
 beforeEach(() => { localStorage.clear(); vi.clearAllMocks(); vi.stubGlobal("Audio", TestAudio); });
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 describe("live specification playback cancellation", () => {
   it("stops a pending synthesis immediately and never plays its late result", async () => {
     let resolveFirst: ((value: string) => void) | undefined;
@@ -58,5 +59,81 @@ describe("live specification playback cancellation", () => {
     expect(screen.getByTestId("batch-ids")).toBeEmptyDOMElement();
     expect(screen.getAllByText("رد مستقل").length).toBeGreaterThan(0);
     expect(mocks.play).not.toHaveBeenCalledWith("second-audio");
+  });
+});
+
+describe("automatic hosting through the live controls", () => {
+  it("stops active automatic speech immediately without clearing independent speech", async () => {
+    vi.useFakeTimers();
+    mocks.vault.mockResolvedValue("host-audio");
+    render(<LiveStudio storeId="store-a" />);
+    fireEvent.click(screen.getByRole("button", { name: "تشغيل أو إطفاء الخطابة التلقائية" }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(20000); });
+    expect(mocks.play).toHaveBeenCalledWith("host-audio");
+    fireEvent.click(screen.getByRole("button", { name: "تشغيل أو إطفاء الخطابة التلقائية" }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(screen.queryByText("📻 خطابة تلقائية")).not.toBeInTheDocument();
+    expect(mocks.play).toHaveBeenCalledTimes(1);
+  });
+  it("is opt-in, starts after silence, and cancels late synthesis when switched off", async () => {
+    vi.useFakeTimers();
+    let resolveAudio: ((value: string) => void) | undefined;
+    mocks.vault.mockImplementation(() => new Promise<string>((resolve) => { resolveAudio = resolve; }));
+    render(<LiveStudio storeId="store-a" />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(25000); });
+    expect(mocks.vault).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "تشغيل أو إطفاء الخطابة التلقائية" }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(19000); });
+    expect(mocks.vault).not.toHaveBeenCalled();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(mocks.vault).toHaveBeenCalledTimes(1);
+    expect(mocks.vault).toHaveBeenCalledWith(HOST_LINES[0], expect.anything(), expect.anything());
+    fireEvent.click(screen.getByRole("button", { name: "تشغيل أو إطفاء الخطابة التلقائية" }));
+    await act(async () => { resolveAudio?.("late-host-audio"); await vi.advanceTimersByTimeAsync(60000); });
+    expect(mocks.play).not.toHaveBeenCalledWith("late-host-audio");
+    expect(mocks.vault).toHaveBeenCalledTimes(1);
+  });
+  it("interrupts only automatic speech when the owner queues a reply", async () => {
+    vi.useFakeTimers();
+    let resolveAudio: ((value: string) => void) | undefined;
+    mocks.vault.mockImplementation((text: string) => text === "رد مستقل" ? Promise.resolve("independent-audio") : new Promise<string>((resolve) => { resolveAudio = resolve; }));
+    render(<LiveStudio storeId="store-a" />);
+    fireEvent.click(screen.getByRole("button", { name: "تشغيل أو إطفاء الخطابة التلقائية" }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(20000); });
+    fireEvent.change(screen.getByPlaceholderText("اكتب جملة تقولها الموظفة، أو فكرة وخلّ الذكاء يصيغها بأسلوبها"), { target: { value: "رد مستقل" } });
+    fireEvent.click(screen.getByText("➕ للطابور"));
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(mocks.play).toHaveBeenCalledWith("independent-audio");
+    fireEvent.click(screen.getByRole("button", { name: "تشغيل أو إطفاء الخطابة التلقائية" }));
+    await act(async () => { resolveAudio?.("late-host-audio"); await vi.advanceTimersByTimeAsync(100); });
+    expect(mocks.play).not.toHaveBeenCalledWith("late-host-audio");
+  });
+  it("handles real input from the comment control without enabling legacy auto replies", async () => {
+    mocks.vault.mockResolvedValue("marriage-audio");
+    render(<LiveStudio storeId="store-a" />);
+    fireEvent.click(screen.getByRole("button", { name: "تشغيل أو إطفاء الخطابة التلقائية" }));
+    const input = screen.getByDisplayValue("وش أخبارك اليوم؟");
+    fireEvent.change(input, { target: { value: "أبي عريس" } });
+    fireEvent.click(screen.getByRole("button", { name: "إرسال تعليق" }));
+    await waitFor(() => expect(mocks.play).toHaveBeenCalledWith("marriage-audio"));
+    expect(mocks.vault).toHaveBeenCalledTimes(1);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "تشغيل أو إطفاء الخطابة التلقائية" })); });
+  });
+  it("cancels a store's pending automatic audio on a store change", async () => {
+    vi.useFakeTimers();
+    let resolveAudio: ((value: string) => void) | undefined;
+    mocks.vault.mockImplementation(() => new Promise<string>((resolve) => { resolveAudio = resolve; }));
+    localStorage.setItem("live_host_v1:store-a", JSON.stringify({ idleSec: 15, lines: ["عبارة المتجر الأول"] }));
+    const { rerender } = render(<LiveStudio storeId="store-a" />);
+    fireEvent.click(screen.getByRole("button", { name: "تشغيل أو إطفاء الخطابة التلقائية" }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(15000); });
+    expect(mocks.vault).toHaveBeenCalledWith("عبارة المتجر الأول", expect.anything(), expect.anything());
+    rerender(<LiveStudio storeId="store-b" />);
+    await act(async () => { resolveAudio?.("store-a-audio"); await vi.advanceTimersByTimeAsync(30000); });
+    expect(mocks.play).not.toHaveBeenCalledWith("store-a-audio");
+    expect(mocks.vault).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "تشغيل أو إطفاء الخطابة التلقائية" }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(20000); });
+    expect(mocks.vault).toHaveBeenLastCalledWith(HOST_LINES[0], expect.anything(), expect.anything());
   });
 });

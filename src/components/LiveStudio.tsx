@@ -12,15 +12,17 @@ import { QuickVoiceBoard } from "@/components/QuickVoiceBoard";
 import { SpecsBoard } from "@/components/SpecsBoard";
 import { LiveGuestsStrip } from "@/components/LiveGuestsStrip";
 import { makeSpecsBatch, removeSpecsBatch, type SpecSpeech } from "@/lib/live-specs-batch";
-import { Users, Gem, X } from "lucide-react";
+import { Users, Gem, X, Radio } from "lucide-react";
+import { LiveAutoHostSettings } from "@/components/LiveAutoHostSettings";
+import { DEFAULT_HOST, readHostConfig, hostIdleDue, hostEventReply, LiveHostRotation, type HostConfig } from "@/lib/live-auto-host";
 import { VOICE_MODELS, type VoiceModel, getStudioVoice } from "@/lib/voice-model";
 import { LiveStudioPlus } from "@/components/LiveStudioPlus";
 import { useLivePlus } from "@/lib/use-live-plus";
-import { reconnectDelay, type LiveEvent } from "@/lib/live-plus";
+import { reconnectDelay, PlusEventGuard, type LiveEvent } from "@/lib/live-plus";
 
 type EvType = "comment" | "gift" | "follow" | "like" | "join" | "share";
 type Ev = LiveEvent;
-type QItem = { id: string; label: string; text: string; status: "thinking" | "ready" | "speaking" | "error"; specId?: string };
+type QItem = { id: string; label: string; text: string; status: "thinking" | "ready" | "speaking" | "error"; specId?: string; autoHost?: boolean };
 
 const LS = "live_studio_v1";
 const NADA_PERSONA = { name: "أم ندى", role: "خطابة سعودية من المدينة المنورة، موثوقة تدير مساحة تيك توك عن الزواج والنصيب", personality: "رزينة وحنونة مثل الأخت الكبيرة، خفيفة ظل، كلامها دافئ ومطمئن، ترحب بكل شخص باسمه، تسولف قصص نصيب وتوفيق بدون أسماء، وتفتح نقاشات عن الزواج والتفاهم.", dialect: "سعودية نجدية أصيلة", rules: "لا تذكرين أسعار أو مبالغ أبداً إلا إذا سُئلتِ مباشرة. ركزي على الستر والحلال والأمانة وحفظ أسرار الناس. التسجيل عن طريق الرابط في البايو أو الواتساب فقط. لا تذكرين أسماء حقيقية في القصص.", topicStyle: "تبدأ بقصة نصيب قصيرة أو موقف لطيف من الخطوبة ثم تسأل الحضور عن رأيهم.", topics: ["قصة اثنين ترددوا وتوفقوا", "أهم صفة في شريك الحياة", "فارق العمر عائق أو لا؟", "أغرب شرط سمعتوه بالزواج", "موقف مضحك في الشوفة الشرعية", "نصيحة للمقبلين على الزواج"], avatar: "" };
@@ -110,12 +112,21 @@ export function LiveStudio({ storeId }: { storeId?: string }) {
   const [topOpen, setTopOpen] = useState(true);
   const [guestsFloating, setGuestsFloating] = useState(false);
   const [specsFloating, setSpecsFloating] = useState(false);
+  const [hostEnabled, setHostEnabled] = useState(false);
+  const hostEnabledRef = useRef(false);
+  const [hostSettings, setHostSettings] = useState<{ scope: string | undefined; config: HostConfig }>({ scope: undefined, config: DEFAULT_HOST });
+  const hostConfig = hostSettings.scope === storeId ? hostSettings.config : DEFAULT_HOST;
+  const hostConfigRef = useRef(hostConfig); hostConfigRef.current = hostConfig;
+  const hostRotation = useRef(new LiveHostRotation());
+  const hostGuard = useRef(new PlusEventGuard());
+  const listeningRef = useRef(false);
   const activeItem = useRef<string | null>(null);
   const cancelPlayback = useRef<(() => void) | null>(null);
   const cancelledItems = useRef(new Set<string>());
   const [fabPos, setFabPos] = useState({ x: 8, y: 160 }); const [writeOpen, setWriteOpen] = useState(false); const [fabText, setFabText] = useState("");
   const drag = useRef<{ dx: number; dy: number; moved: boolean } | null>(null);
   const [listening, setListening] = useState(false);
+  listeningRef.current = listening;
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [simUser, setSimUser] = useState("أبو فهد");
   const [simText, setSimText] = useState("وش أخبارك اليوم؟");
@@ -207,10 +218,53 @@ export function LiveStudio({ storeId }: { storeId?: string }) {
   };
   useEffect(() => { void pump(); }, [queue, paused]);
 
-  const enqueue = (label: string, text: string, front = false) => {
-    if (!text.trim()) return;
-    setQueue((q) => { if (q.some((x) => x.text.trim() === text.trim())) return q; const it: QItem = { id: uid(), label, text, status: "ready" }; const removable = q.map((x) => !x.specId && x.id !== activeItem.current).lastIndexOf(true); const base = q.length >= sRef.current.filters.maxQ && removable >= 0 ? q.filter((_, i) => i !== removable) : q; return front ? [it, ...base] : [...base, it]; });
+  const interruptHost = () => {
+    lastAct.current = Date.now();
+    const owned = qRef.current.filter((item) => item.autoHost);
+    for (const item of owned) cancelledItems.current.add(item.id);
+    const next = qRef.current.filter((item) => !item.autoHost);
+    qRef.current = next;
+    setQueue((q) => q.filter((item) => !item.autoHost));
+    if (owned.some((item) => item.id === activeItem.current)) cancelPlayback.current?.();
   };
+  const interruptHostRef = useRef(interruptHost); interruptHostRef.current = interruptHost;
+  useEffect(() => {
+    if (paused || muted || listening) interruptHostRef.current();
+  }, [paused, muted, listening]);
+  useEffect(() => {
+    hostEnabledRef.current = false; setHostEnabled(false); interruptHostRef.current();
+    hostRotation.current = new LiveHostRotation(); hostGuard.current = new PlusEventGuard();
+    let config = readHostConfig(null);
+    if (storeId) { try { config = readHostConfig(JSON.parse(localStorage.getItem(`live_host_v1:${storeId}`) || "null")); } catch { /* retain defaults */ } }
+    setHostSettings({ scope: storeId, config });
+    return () => { hostEnabledRef.current = false; };
+  }, [storeId]);
+  const updateHostConfig = (config: HostConfig) => {
+    setHostSettings({ scope: storeId, config }); hostConfigRef.current = config;
+    if (storeId) { try { localStorage.setItem(`live_host_v1:${storeId}`, JSON.stringify(config)); } catch { toast.error("ما قدرنا نحفظ إعدادات الخطابة على جهازك"); } }
+  };
+  const toggleHost = () => {
+    const enabled = !hostEnabledRef.current;
+    hostEnabledRef.current = enabled; setHostEnabled(enabled); interruptHost();
+    if (enabled) { unlockAudio(); setPaused(false); pausedRef.current = false; }
+    toast.success(enabled ? "الخطابة التلقائية شغّالة" : "الخطابة التلقائية مطفية");
+  };
+  const enqueue = (label: string, text: string, front = false, autoHost = false) => {
+    if (!text.trim()) return;
+    if (!autoHost) interruptHost();
+    setQueue((q) => { if (q.some((x) => x.text.trim() === text.trim())) return q; const it: QItem = { id: uid(), label, text, status: "ready", autoHost }; const removable = q.map((x) => !x.specId && x.id !== activeItem.current).lastIndexOf(true); const base = q.length >= sRef.current.filters.maxQ && removable >= 0 ? q.filter((_, i) => i !== removable) : q; return front ? [it, ...base] : [...base, it]; });
+  };
+  const hostEnqueueRef = useRef(enqueue); hostEnqueueRef.current = enqueue;
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const config = hostConfigRef.current;
+      if (!hostIdleDue({ enabled: hostEnabledRef.current, paused: pausedRef.current, muted: mutedRef.current, listening: listeningRef.current, busy: playing.current || qRef.current.length > 0, now: Date.now(), lastActivity: lastAct.current, idleSec: config.idleSec })) return;
+      lastAct.current = Date.now();
+      const line = hostRotation.current.next(config.lines);
+      if (line) hostEnqueueRef.current("📻 خطابة تلقائية", line, false, true);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, []);
   const plus = useLivePlus(storeId, (label, text, front) => enqueue(`✨ تطوير · ${label}`, text, front));
   useEffect(() => {
     if (!plus.enabled) setQueue((q) => q.filter((item) => !item.label.startsWith("✨ تطوير ·") || item.status === "speaking"));
@@ -235,6 +289,7 @@ ${CITY}
   const storyIdentity = () => { const p = sRef.current.persona; return `اسمك ${p.name}، ${p.role}. شخصيتك: ${p.personality}. لهجتك: ${p.dialect}. ${CITY} ${p.rules ? `قوانين صاحب البث: ${p.rules}` : ""}`; };
   const lastAi = useRef(0);
   const ai = async (label: string, prompt: string, front = false, story = false) => {
+    interruptHost();
     // تهدئة: لا نزحم المفاتيح بطلبات تعليقات متزامنة
     if (!front && !story) { if (qRef.current.filter((x) => x.status === "thinking").length >= 2 || Date.now() - lastAi.current < 1500) return ""; }
     lastAi.current = Date.now();
@@ -288,7 +343,12 @@ ${CITY}
     const blocked = f.blocked.some((b) => b && e.user.includes(b));
     const comment = (e.text ?? "").trim();
     const allowed = !blocked && (e.type !== "comment" || (comment.length >= f.minLen && !(f.noLinks && /https?:|www\./.test(comment)) && !(f.onlyQ && !/[؟?]|وش|كيف|ليش|متى|وين|مين|هل/.test(comment)) && !f.banned.some((b) => b && comment.includes(b))));
+    if (allowed && ["comment", "gift", "join"].includes(e.type)) interruptHost();
     if (allowed && plus.onEvent(e)) return;
+    if (allowed && hostEnabledRef.current && !pausedRef.current && !mutedRef.current && !listeningRef.current) {
+      const reply = hostEventReply(e, hostConfigRef.current, hostGuard.current);
+      if (reply) { enqueue(`📻 ${reply.label}`, reply.text, true, true); return; }
+    }
     if (!a.enabled || f.blocked.some((b) => b && e.user.includes(b))) return;
     const now = Date.now(); const cdKey = `${e.type}:${e.user}`; const cd = (e.type === "join" ? a.joinCd : a.userCd) * 1000;
     if ((cds.current.get(cdKey) ?? 0) > now - cd) return;
@@ -306,7 +366,7 @@ ${CITY}
   const handleRef = useRef(handle); handleRef.current = handle;
 
   useEffect(() => {
-    const t = setInterval(() => { const st = sRef.current; if (st.auto.enabled && st.auto.idle && !playing.current && qRef.current.length === 0 && Date.now() - lastAct.current > st.auto.idleSec * 1000) { lastAct.current = Date.now(); const g = IDLE_WELCOME.filter((x) => !recent.current.includes(x)); enqueue("🤍 ترحيب", g[Math.floor(Math.random() * g.length)] ?? IDLE_WELCOME[0]!); } }, 5000);
+    const t = setInterval(() => { const st = sRef.current; if (!hostEnabledRef.current && st.auto.enabled && st.auto.idle && !playing.current && qRef.current.length === 0 && Date.now() - lastAct.current > st.auto.idleSec * 1000) { lastAct.current = Date.now(); const g = IDLE_WELCOME.filter((x) => !recent.current.includes(x)); enqueue("🤍 ترحيب", g[Math.floor(Math.random() * g.length)] ?? IDLE_WELCOME[0]!); } }, 5000);
     return () => clearInterval(t);
   }, []);
 
@@ -341,6 +401,7 @@ ${CITY}
   };
 
   const talk = (mode: "exact" | "ai" = "exact") => {
+    interruptHost();
     const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (!SR) { toast.error("متصفحك ما يدعم التحدث، جرب كروم"); return; }
     const r = new SR(); r.lang = "ar-SA"; r.interimResults = false; r.continuous = false; r.maxAlternatives = 1;
@@ -390,6 +451,7 @@ ${CITY}
   );
 
   const startSpecs = (items: SpecSpeech[], selected: string[]) => {
+    interruptHost();
     unlockAudio(); setPaused(false); pausedRef.current = false;
     setQueue((q) => [...q, ...makeSpecsBatch(items, selected, q)]);
   };
@@ -426,6 +488,10 @@ ${CITY}
           <Button onClick={connect} variant={ws.current || retryIn > 0 ? "secondary" : "default"}>{ws.current || retryIn > 0 ? "⏹ قطع" : "🔗 اتصال بالبث"}</Button>
         </div>
         <Toggle label="🤖 الرد التلقائي" v={s.auto.enabled} on={(b) => up("auto", { enabled: b })} />
+        <div className="flex items-center justify-between gap-2">
+          <Button variant={hostEnabled ? "default" : "secondary"} onClick={toggleHost} disabled={!storeId} aria-pressed={hostEnabled}><Radio /> الخطابة التلقائية: {hostEnabled ? "شغّالة" : "مطفية"}</Button>
+          <LiveAutoHostSettings config={hostConfig} onChange={updateHostConfig} disabled={!storeId} />
+        </div>
         <div className="grid grid-cols-3 gap-2 text-center text-xs sm:grid-cols-6">
           {(Object.keys(ICON) as EvType[]).map((k) => <div key={k} className="rounded-xl bg-muted/50 py-2"><div className="text-lg">{ICON[k]}</div>{counts[k] ?? 0}</div>)}
         </div>
@@ -638,6 +704,7 @@ ${CITY}
         <button title="تشغيل/إيقاف النطق" onClick={() => setPaused((p) => !p)} className={`h-9 w-9 rounded-full text-base ${paused ? "bg-primary text-primary-foreground" : "bg-muted"}`}>{paused ? "▶" : "⏸"}</button>
         <Button size="icon" variant={guestsFloating ? "default" : "secondary"} className="shrink-0 rounded-full" title="إظهار أو إخفاء القستات والداخلين" aria-label="شريط القستات والداخلين" aria-pressed={guestsFloating} onClick={() => setGuestsFloating((v) => !v)}><Users /></Button>
         <Button size="icon" variant={specsFloating ? "default" : "secondary"} className="shrink-0 rounded-full" title="إظهار أو إخفاء المواصفات والنطق" aria-label="شريط المواصفات والنطق" aria-pressed={specsFloating} onClick={() => setSpecsFloating((v) => !v)}><Gem /></Button>
+        <Button size="icon" variant={hostEnabled ? "default" : "secondary"} className="shrink-0 rounded-full" title={hostEnabled ? "إطفاء الخطابة التلقائية" : "تشغيل الخطابة التلقائية"} aria-label="تشغيل أو إطفاء الخطابة التلقائية" aria-pressed={hostEnabled} disabled={!storeId} onClick={toggleHost}><Radio /></Button>
         <button title="كتم البث" onClick={() => { const m = !muted; setMuted(m); mutedRef.current = m; if (player.current) player.current.muted = m; if (audio.current) audio.current.muted = m; toast(m ? "🔇 انكتم البث" : "🔊 رجع الصوت"); }} className={`h-9 w-9 rounded-full text-base ${muted ? "bg-destructive text-destructive-foreground" : "bg-muted"}`}>{muted ? "🔇" : "🔊"}</button>
       </div>
       {writeOpen && <div className="fixed inset-x-2 bottom-16 z-50 mx-auto flex max-w-xl gap-1.5 rounded-xl border bg-background p-2 shadow-lg">

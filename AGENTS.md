@@ -11,6 +11,8 @@
 
 # Technical decisions
 
+- Live automatic hosting is opt-in per session, with store-scoped local settings and source-owned queue items; reuse existing synthesis and interrupt only its items on live activity or disable — prevents duplicate speech, late playback, and changes to legacy controls.
+
 - LiveStudio advanced tools live in a separate opt-in controller and panel, sharing the existing voice queue; persist their own store-scoped preference key and cancel bounded reconnect retries on stop or disable — preserve legacy controls and prevent duplicate replies or cross-store leads.
 
 - Phone voice comparison profiles live in a browser-safe helper; the legacy profile stays the default, and natural TTS uses a separate vault synthesis profile so comparison never reuses legacy audio.
