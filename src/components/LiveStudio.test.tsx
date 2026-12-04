@@ -1,14 +1,20 @@
 import { act, fireEvent, render, screen, waitFor, cleanup } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ vault: vi.fn(), play: vi.fn() }));
+const mocks = vi.hoisted(() => ({ vault: vi.fn(), play: vi.fn(), end: undefined as (() => void) | undefined }));
 vi.mock("@tanstack/react-start", () => ({ useServerFn: () => vi.fn() }));
 vi.mock("@/lib/ai.functions", () => ({ fishSpeak: vi.fn(), smartReply: vi.fn() }));
 vi.mock("@/lib/call-vault", () => ({ vaultSpeak: mocks.vault }));
 vi.mock("@/lib/use-live-plus", () => ({ useLivePlus: () => ({ enabled: false, config: { reconnect: false }, onEvent: () => false }) }));
 vi.mock("@/components/LiveStudioPlus", () => ({ LiveStudioPlus: () => null }));
 vi.mock("@/components/CallVoiceVault", () => ({ CallVoiceVault: () => null }));
-vi.mock("@/components/QuickVoiceBoard", () => ({ QuickVoiceBoard: () => null }));
+vi.mock("@/components/QuickVoiceBoard", () => ({ QuickVoiceBoard: ({ onBatch, onStopBatch }: {
+  onBatch: (items: { id: string; text: string }[], selected: string[], seconds: number) => void;
+  onStopBatch: (selected?: string[]) => void;
+}) => <div>
+  <button onClick={() => onBatch([{ id: "r1", text: "رد أول" }, { id: "r2", text: "رد ثاني" }], ["r1", "r2"], 3)}>start replies</button>
+  <button onClick={() => onStopBatch()}>stop replies</button>
+</div> }));
 vi.mock("@/components/SpecsBoard", () => ({ SpecsBoard: ({ onBatch, onStopBatch, activeSpecIds }: {
   onBatch: (items: { id: string; n: number; speech: string }[], selected: string[]) => void;
   onStopBatch: (selected?: string[]) => void; activeSpecIds: string[];
@@ -27,12 +33,12 @@ class TestAudio extends EventTarget {
   onended: (() => void) | null = null;
   onerror: (() => void) | null = null;
   constructor(src = "") { super(); this.src = src; }
-  play() { if (this.src && !this.src.startsWith("data:")) { mocks.play(this.src); this.onplaying?.(); } return Promise.resolve(); }
+  play() { if (this.src && !this.src.startsWith("data:")) { mocks.play(this.src); mocks.end = () => this.onended?.(); this.onplaying?.(); } return Promise.resolve(); }
   pause() {}
   load() {}
   removeAttribute() {}
 }
-beforeEach(() => { localStorage.clear(); vi.clearAllMocks(); vi.stubGlobal("Audio", TestAudio); });
+beforeEach(() => { localStorage.clear(); vi.clearAllMocks(); mocks.end = undefined; vi.stubGlobal("Audio", TestAudio); });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 describe("live specification playback cancellation", () => {
   it("stops a pending synthesis immediately and never plays its late result", async () => {
@@ -59,6 +65,42 @@ describe("live specification playback cancellation", () => {
     expect(screen.getByTestId("batch-ids")).toBeEmptyDOMElement();
     expect(screen.getAllByText("رد مستقل").length).toBeGreaterThan(0);
     expect(mocks.play).not.toHaveBeenCalledWith("second-audio");
+  });
+});
+
+describe("selected replies through the live queue", () => {
+  it("waits three seconds after the first reply ends before starting the second", async () => {
+    vi.useFakeTimers(); mocks.vault.mockImplementation((text: string) => Promise.resolve(text));
+    render(<LiveStudio />);
+    fireEvent.click(screen.getByText("start replies"));
+    await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+    expect(mocks.play.mock.calls.map((call) => call[0])).toEqual(["رد أول"]);
+    await act(async () => { mocks.end?.(); await vi.advanceTimersByTimeAsync(2999); });
+    expect(mocks.play).not.toHaveBeenCalledWith("رد ثاني");
+    await act(async () => { await vi.advanceTimersByTimeAsync(51); });
+    expect(mocks.play).toHaveBeenCalledWith("رد ثاني");
+    await act(async () => { fireEvent.click(screen.getByText("stop replies")); });
+  });
+  it("cancels while waiting and still plays independent speech", async () => {
+    vi.useFakeTimers(); mocks.vault.mockImplementation((text: string) => Promise.resolve(text));
+    render(<LiveStudio />); fireEvent.click(screen.getByText("start replies"));
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    await act(async () => { mocks.end?.(); await vi.advanceTimersByTimeAsync(100); });
+    fireEvent.change(screen.getByPlaceholderText("اكتب جملة تقولها الموظفة، أو فكرة وخلّ الذكاء يصيغها بأسلوبها"), { target: { value: "رد مستقل" } });
+    fireEvent.click(screen.getByText("➕ للطابور"));
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(mocks.play).toHaveBeenCalledWith("رد مستقل");
+    await act(async () => { fireEvent.click(screen.getByText("stop replies")); mocks.end?.(); await vi.advanceTimersByTimeAsync(5000); });
+    expect(mocks.play).not.toHaveBeenCalledWith("رد ثاني");
+  });
+  it("cancels late reply synthesis without playing its result", async () => {
+    let resolve: ((src: string) => void) | undefined;
+    mocks.vault.mockImplementation(() => new Promise<string>((done) => { resolve = done; }));
+    render(<LiveStudio />); fireEvent.click(screen.getByText("start replies"));
+    await waitFor(() => expect(mocks.vault).toHaveBeenCalled());
+    fireEvent.click(screen.getByText("stop replies"));
+    await act(async () => { resolve?.("late-reply"); await Promise.resolve(); });
+    expect(mocks.play).not.toHaveBeenCalledWith("late-reply");
   });
 });
 

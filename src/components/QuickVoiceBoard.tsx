@@ -2,6 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { listClips } from "@/lib/call-vault";
 import { loadPref, savePref } from "@/lib/ui-prefs";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { ListChecks, Play, Square, X } from "lucide-react";
+import type { ReplySpeech } from "@/lib/live-replies-batch";
 
 // 🎛️ لوحة الأصوات الفورية: كل جملة تتولد مرة وحدة وتنحفظ في الجهاز، والضغطة بعدها تنطق على طول
 type Voice = { id: string; model: string; speed: number; gain: number; emotion: string; volume?: number; device?: string };
@@ -29,7 +33,9 @@ const dbGet = async (k: string) => { const db = await dbP(); return new Promise<
 const dbPut = async (k: string, b: Blob) => { const db = await dbP(); return new Promise<void>((res) => { const tx = db.transaction("a", "readwrite"); tx.objectStore("a").put(b, k); tx.oncomplete = () => res(); tx.onerror = () => res(); }); };
 const dbDel = async (k: string) => { const db = await dbP(); db.transaction("a", "readwrite").objectStore("a").delete(k); };
 
-export function QuickVoiceBoard({ voice, speak, onSmart, onSay }: { voice: Voice; speak: SpeakFn; onSmart: (label: string, prompt: string) => void; onSay?: (text: string) => void }) {
+export function QuickVoiceBoard({ voice, speak, onSmart, onSay, onBatch, onStopBatch, activeReplyIds = [] }: { voice: Voice; speak: SpeakFn; onSmart: (label: string, prompt: string) => void; onSay?: (text: string) => void; onBatch?: (items: ReplySpeech[], selected: string[], seconds: number) => void; onStopBatch?: (selected?: string[]) => void; activeReplyIds?: string[] }) {
+  const [selected, setSelected] = useState<string[]>([]);
+  const [gapSeconds, setGapSeconds] = useState(0);
   const [heard, setHeard] = useState(""); const [hits, setHits] = useState<string[]>([]); const [mic, setMic] = useState(false);
   const score = (h: string, t: string) => { const w = h.split(/\s+/).filter((x) => x.length > 1); return w.filter((x) => t.includes(x)).length / Math.max(1, w.length); };
   const listen = () => {
@@ -96,6 +102,15 @@ export function QuickVoiceBoard({ voice, speak, onSmart, onSay }: { voice: Voice
         <div><h3 className="font-semibold">🎛️ لوحة الأصوات الفورية</h3><p className="text-xs text-muted-foreground">الصوت المحفوظ ينطق بلحظة الضغط · جاهز {nReady}/{all.length}</p></div>
         <button onClick={() => void prepAll()} disabled={!!prog} className="rounded-full border border-primary bg-primary px-3 py-1.5 text-xs text-primary-foreground disabled:opacity-60">{prog ? `⏳ تجهيز ${prog}` : "⚡ جهّز كل الأصوات"}</button>
       </div>
+      {onBatch && <div className="sticky top-0 z-20 flex flex-wrap items-center gap-2 border-b bg-card py-2">
+        <span className="text-xs">المحدد: {all.filter((i) => selected.includes(i.t)).length} · بالدور: {activeReplyIds.length}</span>
+        <Button size="sm" variant="outline" onClick={() => setSelected(all.filter((i) => !q || i.t.includes(q)).map((i) => i.t))}><ListChecks /> تحديد الكل</Button>
+        <Button size="icon" variant="outline" title="إلغاء تحديد الردود" aria-label="إلغاء تحديد الردود" onClick={() => setSelected([])}><X /></Button>
+        <label className="flex items-center gap-2 text-xs">بين الردود (ثواني)<Input aria-label="الانتظار بين الردود بالثواني" type="number" min={0} step={0.5} value={gapSeconds} onChange={(e) => setGapSeconds(Math.max(0, Number(e.target.value) || 0))} className="h-8 w-20" /></label>
+        <Button size="sm" disabled={!all.some((i) => selected.includes(i.t))} onClick={() => onBatch(all.map((i) => ({ id: i.t, text: i.t })), selected, gapSeconds)}><Play /> نطق الردود المحددة</Button>
+        <Button size="sm" variant="outline" disabled={!selected.some((id) => activeReplyIds.includes(id))} onClick={() => onStopBatch?.(selected)}><Square /> وقف المحدد</Button>
+        <Button size="sm" variant="outline" disabled={!activeReplyIds.length} onClick={() => onStopBatch?.()}><Square /> وقف كل الردود</Button>
+      </div>}
       <div className="sticky top-0 z-10 grid grid-cols-4 gap-1.5 rounded-xl bg-muted/60 p-2 text-xs">
         <button onClick={stop} className="rounded-lg bg-destructive py-2 font-bold text-destructive-foreground">⏹ وقف</button>
         <button onClick={() => last.current && void play(last.current)} className="rounded-lg border bg-background py-2">🔁 إعادة</button>
@@ -117,6 +132,7 @@ export function QuickVoiceBoard({ voice, speak, onSmart, onSay }: { voice: Voice
         <div key={c}><div className="mb-1.5 text-xs font-semibold">{c}</div>
           <div className="grid grid-cols-3 gap-1 sm:grid-cols-5">{it.map((i) => (
             <div key={i.t} className={`relative rounded-lg border ${playing === i.t ? "border-primary bg-primary/10" : "bg-background"}`}>
+              {onBatch && <label className="flex items-center gap-1 border-b px-1.5 py-1 text-[11px]"><input type="checkbox" aria-label={`تحديد الرد: ${i.t}`} checked={selected.includes(i.t)} onChange={(e) => setSelected((ids) => e.target.checked ? [...ids, i.t] : ids.filter((id) => id !== i.t))} />{activeReplyIds.includes(i.t) ? "بالدور" : "تحديد"}</label>}
               <button onClick={() => void play(i.t)} disabled={busy[i.t]} className="line-clamp-2 h-12 w-full px-1.5 py-1 text-right text-[11px] leading-tight">{busy[i.t] ? "⏳ " : ready[i.t] ? "🔊 " : "🔈 "}{i.t}</button>
               <div className="absolute bottom-0 left-0 flex gap-1 p-0.5 text-[9px] opacity-60"><button onClick={() => void regen(i.t)} title="أعد التوليد">♻️</button><button onClick={() => void edit(i)} title="عدّل الكلام">✏️</button>{i.custom && <button onClick={() => remove(i.t)} title="حذف">🗑️</button>}</div>
             </div>))}</div>

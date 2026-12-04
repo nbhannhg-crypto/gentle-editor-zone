@@ -84,7 +84,7 @@ export function SpecsBoard({ onSay, onBatch, onStopBatch, activeSpecIds = [], fl
       {(open || floating) && <>
         {onBatch && <div className="flex shrink-0 flex-wrap items-center gap-1 border-b bg-background pb-1">
           <span className="text-[11px]">المحدد: {selected.filter((id) => list.some((item) => item.id === id)).length} · بالدور: {activeSpecIds.length}</span>
-          <Button size="icon" variant="outline" title="تحديد الكل" aria-label="تحديد كل المواصفات" onClick={() => setSelected(list.map((item) => item.id))}><ListChecks /></Button>
+          <Button size="sm" variant="outline" title="تحديد الكل" aria-label="تحديد كل المواصفات" onClick={() => setSelected(list.map((item) => item.id))}><ListChecks /> تحديد الكل</Button>
           <Button size="icon" variant="outline" title="إلغاء التحديد" aria-label="إلغاء تحديد المواصفات" onClick={() => setSelected([])}><X /></Button>
           <Button size="sm" disabled={selected.length === 0} onClick={() => onBatch(list, selected)}><Play /> نطق المحدد</Button>
           <Button size="sm" variant="outline" disabled={!selected.some((id) => activeSpecIds.includes(id))} onClick={() => onStopBatch?.(selected)}><Square /> وقف المحدد</Button>

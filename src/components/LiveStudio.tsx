@@ -19,10 +19,11 @@ import { VOICE_MODELS, type VoiceModel, getStudioVoice } from "@/lib/voice-model
 import { LiveStudioPlus } from "@/components/LiveStudioPlus";
 import { useLivePlus } from "@/lib/use-live-plus";
 import { reconnectDelay, PlusEventGuard, type LiveEvent } from "@/lib/live-plus";
+import { LiveBatchTiming, makeRepliesBatch, type ReplySpeech } from "@/lib/live-replies-batch";
 
 type EvType = "comment" | "gift" | "follow" | "like" | "join" | "share";
 type Ev = LiveEvent;
-type QItem = { id: string; label: string; text: string; status: "thinking" | "ready" | "speaking" | "error"; specId?: string; autoHost?: boolean };
+type QItem = { id: string; label: string; text: string; status: "thinking" | "ready" | "speaking" | "error"; specId?: string; autoHost?: boolean; replyId?: string; batchId?: string; gapMs?: number };
 
 const LS = "live_studio_v1";
 const NADA_PERSONA = { name: "أم ندى", role: "خطابة سعودية من المدينة المنورة، موثوقة تدير مساحة تيك توك عن الزواج والنصيب", personality: "رزينة وحنونة مثل الأخت الكبيرة، خفيفة ظل، كلامها دافئ ومطمئن، ترحب بكل شخص باسمه، تسولف قصص نصيب وتوفيق بدون أسماء، وتفتح نقاشات عن الزواج والتفاهم.", dialect: "سعودية نجدية أصيلة", rules: "لا تذكرين أسعار أو مبالغ أبداً إلا إذا سُئلتِ مباشرة. ركزي على الستر والحلال والأمانة وحفظ أسرار الناس. التسجيل عن طريق الرابط في البايو أو الواتساب فقط. لا تذكرين أسماء حقيقية في القصص.", topicStyle: "تبدأ بقصة نصيب قصيرة أو موقف لطيف من الخطوبة ثم تسأل الحضور عن رأيهم.", topics: ["قصة اثنين ترددوا وتوفقوا", "أهم صفة في شريك الحياة", "فارق العمر عائق أو لا؟", "أغرب شرط سمعتوه بالزواج", "موقف مضحك في الشوفة الشرعية", "نصيحة للمقبلين على الزواج"], avatar: "" };
@@ -123,6 +124,9 @@ export function LiveStudio({ storeId }: { storeId?: string }) {
   const activeItem = useRef<string | null>(null);
   const cancelPlayback = useRef<(() => void) | null>(null);
   const cancelledItems = useRef(new Set<string>());
+  const replyTiming = useRef(new LiveBatchTiming());
+  const replyWake = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (replyWake.current) clearTimeout(replyWake.current); }, []);
   const [fabPos, setFabPos] = useState({ x: 8, y: 160 }); const [writeOpen, setWriteOpen] = useState(false); const [fabText, setFabText] = useState("");
   const drag = useRef<{ dx: number; dy: number; moved: boolean } | null>(null);
   const [listening, setListening] = useState(false);
@@ -186,8 +190,9 @@ export function LiveStudio({ storeId }: { storeId?: string }) {
   };
   const pump = async () => {
     if (playing.current || pausedRef.current) return;
-    const next = qRef.current.find((x) => x.status === "ready");
-    if (!next) return;
+    if (replyWake.current) { clearTimeout(replyWake.current); replyWake.current = null; }
+    const next = qRef.current.find((x) => x.status === "ready" && replyTiming.current.ready(x, Date.now()));
+    if (!next) { if (qRef.current.some((x) => x.status === "ready")) replyWake.current = setTimeout(pump, 50); return; }
     playing.current = true; activeItem.current = next.id; patch(next.id, { label: next.label.replace(/^⏳ تجهيز الصوت… /, "") });
     let blocked = false;
     try {
@@ -211,6 +216,7 @@ export function LiveStudio({ storeId }: { storeId?: string }) {
       history.current = [...history.current, { who: "a" as const, t: next.text.slice(0, 400) }].slice(-8);
     } catch (e) { if (!cancelledItems.current.has(next.id)) toast.error((e as Error).message); }
     finally {
+      if (!blocked && !cancelledItems.current.has(next.id)) replyTiming.current.finished(next, Date.now());
       if (!blocked) setQueue((q) => q.filter((x) => x.id !== next.id));
       cancelledItems.current.delete(next.id); activeItem.current = null; cancelPlayback.current = null;
       playing.current = false; lastAct.current = Date.now(); setTimeout(pump, 50);
@@ -252,7 +258,7 @@ export function LiveStudio({ storeId }: { storeId?: string }) {
   const enqueue = (label: string, text: string, front = false, autoHost = false) => {
     if (!text.trim()) return;
     if (!autoHost) interruptHost();
-    setQueue((q) => { if (q.some((x) => x.text.trim() === text.trim())) return q; const it: QItem = { id: uid(), label, text, status: "ready", autoHost }; const removable = q.map((x) => !x.specId && x.id !== activeItem.current).lastIndexOf(true); const base = q.length >= sRef.current.filters.maxQ && removable >= 0 ? q.filter((_, i) => i !== removable) : q; return front ? [it, ...base] : [...base, it]; });
+    setQueue((q) => { if (q.some((x) => x.text.trim() === text.trim())) return q; const it: QItem = { id: uid(), label, text, status: "ready", autoHost }; const removable = q.map((x) => !x.specId && !x.replyId && x.id !== activeItem.current).lastIndexOf(true); const base = q.length >= sRef.current.filters.maxQ && removable >= 0 ? q.filter((_, i) => i !== removable) : q; return front ? [it, ...base] : [...base, it]; });
   };
   const hostEnqueueRef = useRef(enqueue); hostEnqueueRef.current = enqueue;
   useEffect(() => {
@@ -455,6 +461,18 @@ ${CITY}
     unlockAudio(); setPaused(false); pausedRef.current = false;
     setQueue((q) => [...q, ...makeSpecsBatch(items, selected, q)]);
   };
+  const startReplies = (items: ReplySpeech[], selected: string[], seconds: number) => {
+    interruptHost(); unlockAudio(); setPaused(false); pausedRef.current = false;
+    setQueue((q) => [...q, ...makeRepliesBatch(items, selected, q, seconds)]);
+  };
+  const stopReplies = (selected?: string[]) => {
+    const removed = qRef.current.filter((item) => item.replyId && (!selected || selected.includes(item.replyId)));
+    for (const item of removed) cancelledItems.current.add(item.id);
+    const next = qRef.current.filter((item) => !removed.some((owned) => owned.id === item.id));
+    qRef.current = next; setQueue(next);
+    for (const item of removed) if (item.batchId && !next.some((remaining) => remaining.batchId === item.batchId)) replyTiming.current.clear(item.batchId);
+    if (removed.some((item) => item.id === activeItem.current)) cancelPlayback.current?.();
+  };
   const stopSpecs = (selected?: string[]) => {
     const removed = qRef.current.filter((item) => item.specId && (!selected || selected.includes(item.specId)));
     for (const item of removed) cancelledItems.current.add(item.id);
@@ -540,7 +558,7 @@ ${CITY}
           <SpecsBoard floating={specsFloating} onSay={(t) => enqueue("💍 مواصفات", t, true)} onBatch={startSpecs} onStopBatch={stopSpecs} activeSpecIds={queue.flatMap((item) => item.specId ? [item.specId] : [])} />
         </div>
       </div>
-      {<QuickVoiceBoard voice={s.voice} speak={speak as never} onSay={(t) => enqueue("⚡ صوت محفوظ", t, true)} onSmart={(l, p) => void ai(l, p, true)} />}
+      {<QuickVoiceBoard voice={s.voice} speak={speak as never} onSay={(t) => enqueue("⚡ صوت محفوظ", t, true)} onSmart={(l, p) => void ai(l, p, true)} onBatch={startReplies} onStopBatch={stopReplies} activeReplyIds={queue.flatMap((item) => item.replyId ? [item.replyId] : [])} />}
 
       {(
         <div className={card}><div className="mb-1.5 text-xs font-semibold">💾 خزينة الأصوات (أي جملة تكررت تنطق فوراً من المحفوظ)</div><CallVoiceVault playAudio={(u) => { const a = new Audio(u); const d = sRef.current.voice.device; if (d && "setSinkId" in a) void (a as any).setSinkId(d).catch(() => {}); a.volume = Math.max(0.05, Math.min(1, sRef.current.voice.volume ?? 1)); void a.play().catch(() => toast.error("اضغط «🔊 تفعيل الصوت» أول")); }} /></div>
